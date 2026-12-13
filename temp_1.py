@@ -1,108 +1,101 @@
+"""Read locally even when offline; retry network work without long idle sleeps."""
+
 import dht
 import machine
-import time
-import urequests
+import utime
 import network
-import os
-from config import DHT_PIN, LED_PIN, BUTTON_PIN, BASE_URL, STATION_ID, LONG_PRESS_TIME, POLL_INTERVAL, POLL_CHECKS, CREDENTIALS_FILE
+import urequests
+from conn import connect_to_wifi
+from config import (DHT_PIN, BASE_URL, STATION_ID, SAMPLE_INTERVAL_MS,
+                    UPLOAD_INTERVAL_MS, UPLOAD_RETRY_MS, MAX_UPLOAD_RETRY_MS,
+                    WIFI_RETRY_MS, HTTP_TIMEOUT)
 
-# Also initialize when this script is run directly; main.py shares this module.
-try:
-    import weather_display as oled
-    oled.initialize()
-except Exception as e:
-    oled = None
-    print("OLED unavailable:", e)
 
-# Function to read data from DHT22 sensor
-def read_dht22(pin):
-    d = dht.DHT22(machine.Pin(pin))  # Create DHT22 object
-    d.measure()  # Perform measurement
-    temperature_celsius = d.temperature()  # Read temperature in Celsius
-    humidity = d.humidity()  # Read humidity
-    # Convert temperature to Fahrenheit
-    temperature_fahrenheit = (temperature_celsius * 9/5) + 32
-    return temperature_fahrenheit, humidity
+def upload_sample(temperature, humidity):
+    url = '{}{:.1f}-{:.1f}-{}'.format(BASE_URL, temperature, humidity, STATION_ID)
+    response = urequests.get(url, timeout=HTTP_TIMEOUT)
+    try:
+        if not 200 <= response.status_code < 300:
+            raise OSError('Upload HTTP %d' % response.status_code)
+        # Do not allocate/read an unbounded response body just for logging.
+        print('Weather uploaded:', response.status_code)
+    finally:
+        response.close()
 
-# Main function
-def main():
+
+def main(oled=None, button=None, ssid=None, password=None):
+    if button is None:
+        # Direct execution follows the same setup/reset behavior as main.py.
+        from main import make_button
+        button = make_button(oled)
+    sensor = dht.DHT22(machine.Pin(DHT_PIN))
     wlan = network.WLAN(network.STA_IF)
-    print("wlan status in temp.py:", wlan.status())
+    temperature = humidity = None
+    sample_valid = False
+    upload_ok = True
+    next_sample = next_upload = next_wifi = utime.ticks_ms()
+    retry_ms = UPLOAD_RETRY_MS
+    previous_frame = None
 
-    # LED pin (same as used in main.py)
-    led = machine.Pin(LED_PIN, machine.Pin.OUT)
-
-    # persistent hold start (in milliseconds) across iterations
-    hold_start_ms = None
+    def render():
+        nonlocal previous_frame
+        if button.pressed or button.click_count:
+            return
+        title = ('Sensor retry' if not sample_valid else
+                 'WiFi offline' if not wlan.isconnected() else
+                 'Upload retry' if not upload_ok else None)
+        frame = (temperature, humidity, title)
+        if oled is not None and frame != previous_frame:
+            oled.update(temperature, humidity, status=title)
+        previous_frame = frame
 
     while True:
-        sample_available = False
-        try:
-            # Read data from DHT22 sensor
-            temperature, humidity = read_dht22(DHT_PIN)
-            print("Temperature:", temperature, "F")
-            print("Humidity:", humidity, "%")
-            sample_available = True
-            # Show the real sample immediately, even if the upload is slow.
-            if oled is not None:
-                oled.update(temperature, humidity)
-
-            # Construct URL with temperature and humidity as data points
-            url = "{}{:.1f}-{:.1f}-{}".format(BASE_URL, temperature, humidity, STATION_ID)
-            print("URL:", url)
-
-            # Send GET request
-            response = urequests.get(url)
+        if button.poll():
+            return
+        now = utime.ticks_ms()
+        if utime.ticks_diff(now, next_sample) >= 0:
             try:
-                print("Response:", response.text)
-            finally:
-                response.close()
+                sensor.measure()
+                celsius = sensor.temperature()
+                humidity = sensor.humidity()
+                if not (-40 <= celsius <= 80 and 0 <= humidity <= 100):
+                    raise ValueError('Sensor reading out of range')
+                temperature = celsius * 9 / 5 + 32
+                sample_valid = True
+                print('Temperature:', temperature, 'F; humidity:', humidity, '%')
+            except Exception as error:
+                print('Sensor error:', error)
+                temperature = humidity = None
+                sample_valid = False
+            next_sample = utime.ticks_add(utime.ticks_ms(), SAMPLE_INTERVAL_MS)
+        render()
+        interacting = button.pressed or button.click_count
+        if not interacting and not wlan.isconnected() and ssid and utime.ticks_diff(now, next_wifi) >= 0:
+            # A short attempt; button polling can cancel it for setup/reset.
+            connect_to_wifi(ssid, password, max_attempts=5, delay=1, service=button.poll)
+            next_wifi = utime.ticks_add(utime.ticks_ms(), WIFI_RETRY_MS)
+            previous_frame = None
+        if button.poll():
+            return
+        now = utime.ticks_ms()
+        if not interacting and sample_valid and wlan.isconnected() and utime.ticks_diff(now, next_upload) >= 0:
+            try:
+                upload_sample(temperature, humidity)
+                upload_ok = True
+                retry_ms = UPLOAD_RETRY_MS
+                next_upload = utime.ticks_add(utime.ticks_ms(), UPLOAD_INTERVAL_MS)
+            except Exception as error:
+                print('Upload failed:', error)
+                upload_ok = False
+                next_upload = utime.ticks_add(utime.ticks_ms(), retry_ms)
+                retry_ms = min(retry_ms * 2, MAX_UPLOAD_RETRY_MS)
+        render()
+        # Clear a hold/click prompt after release, even if readings are unchanged.
+        if button.pressed or button.click_count:
+            previous_frame = None
+        utime.sleep_ms(50)
 
-            # Check for long-press on the same button used in main.py.
-            # If held for >= 10 seconds, delete wifi_credentials.json and restart.
-            button = machine.Pin(BUTTON_PIN, machine.Pin.IN, machine.Pin.PULL_UP)
 
-            # Poll in small intervals while still performing sensor reads
-            for _ in range(POLL_CHECKS):
-                pressed = (button.value() == 0)  # active low
-                if pressed:
-                    # Turn LED on while held
-                    led.on()
-
-                    now = time.ticks_ms()
-                    if hold_start_ms is None:
-                        hold_start_ms = now
-                    else:
-                        held_ms = time.ticks_diff(now, hold_start_ms)
-                        if held_ms >= LONG_PRESS_TIME:
-                            print("Long press detected. Removing credentials and restarting...")
-                            try:
-                                if CREDENTIALS_FILE in os.listdir('.'):
-                                    os.remove(CREDENTIALS_FILE)
-                                    print('Credentials deleted')
-                                else:
-                                    print('Credentials file not found')
-                            except Exception as e:
-                                print('Failed to delete credentials:', e)
-                            # Ensure LED is off before reset
-                            led.off()
-                            time.sleep(0.2)
-                            machine.reset()
-                else:
-                    # Button not pressed: turn LED off and reset hold timer
-                    led.off()
-                    hold_start_ms = None
-
-                # small delay in milliseconds
-                time.sleep(POLL_INTERVAL/1000)
-
-            time.sleep(0.5)
-        except Exception as e:
-            print("Error:", e)
-            if not sample_available and oled is not None:
-                oled.message("Sensor error", "Retrying in 10s")
-            time.sleep(10)  # Retry after 10 seconds if there's an error
-
-# Run the main function
-main()
-
+if __name__ == '__main__':
+    from main import main as run_station
+    run_station()

@@ -1,103 +1,77 @@
+"""Station entry point: five clicks open setup; a ten-second hold clears WiFi."""
+
 import machine
 import utime
 import network
-import json
-from conn import connect_to_wifi
-from config import BUTTON_PIN, LED_PIN, CLICK_TIMEOUT, CREDENTIALS_FILE
-
-# The display is optional, including when its files have not been uploaded.
-try:
-    import weather_display as oled
-    oled.initialize()
-except Exception as e:
-    oled = None
-    print("OLED unavailable:", e)
-
-def show(*lines):
-    if oled is not None:
-        oled.message(*lines)
+from button import Button
+from conn import connect_to_wifi, load_wifi_credentials, remove_wifi_credentials
 
 
-def start_weather():
-    show("WiFi connected", "Reading sensor")
-    import temp_1
+def make_button(oled):
+    def show(*lines):
+        if oled is not None:
+            oled.message(*lines)
+
+    def clicked(count):
+        if count:
+            show('WiFi setup', 'Button: %d/5' % count, 'Keep clicking')
+        else:
+            show('Click button 5x', 'to open setup')
+
+    def held(seconds):
+        show('Reset WiFi?', 'Hold button 10s', '%d/10 seconds' % seconds, 'Release to cancel')
+
+    def reset():
+        try:
+            remove_wifi_credentials()
+        except OSError as error:
+            print('Cannot clear WiFi:', error)
+            show('Could not reset', 'Release button', 'and try again')
+            return
+        show('WiFi cleared', 'Restarting')
+        machine.reset()
+
+    return Button(on_click=clicked, on_hold=held, on_reset=reset)
 
 
-def setup_prompt(*lines):
-    show(*(lines + ("WiFi setup:", "Click button 5x", "quickly to begin")))
-
-
-show("Starting station", "Loading settings")
-
-# Define GPIO pins for button and LED
-button_pin = machine.Pin(BUTTON_PIN, machine.Pin.IN, machine.Pin.PULL_UP)
-led_pin = machine.Pin(LED_PIN, machine.Pin.OUT)
-
-# Initialize variables
-click_count = 0
-last_click_time = utime.ticks_ms()
-
-# Ensure AP is disabled
-ap = network.WLAN(network.AP_IF)
-ap.active(False)
-
-def load_wifi_credentials():
-    """
-    Load WiFi credentials from a file.
-    
-    :return: Tuple of (ssid, password) if credentials exist, otherwise (None, None)
-    """
+def main():
     try:
-        with open(CREDENTIALS_FILE, 'r') as f:
-            credentials = json.load(f)
-            return credentials['ssid'], credentials['password']
-    except Exception as e:
-        print(f"Failed to load WiFi credentials: {e}")
-        return None, None
+        import weather_display as oled
+        oled.initialize()
+    except Exception as error:
+        oled = None
+        print('OLED unavailable:', error)
 
-# Load WiFi credentials and attempt to connect
-ssid, password = load_wifi_credentials()
-if ssid:
-    if connect_to_wifi(ssid, password, progress=show):
-        print("WiFi connected successfully. Running temp_1.py...")
-        start_weather()
-        while True:
-            pass  # Infinite loop to stop further execution
-    setup_prompt("Saved WiFi failed")
-else:
-    setup_prompt("No saved WiFi")
+    def show(*lines):
+        if oled is not None:
+            oled.message(*lines)
 
-print('Listening for button....')
-# Main loop to listen for button press
-while True:
-    if click_count and utime.ticks_diff(utime.ticks_ms(), last_click_time) > CLICK_TIMEOUT:
-        click_count = 0
-        setup_prompt("Clicks timed out")
-    
-    if button_pin.value() == 0:
-        # Button pressed (pull-up resistor configuration)
-        led_pin.on()  # Turn on the LED
-        utime.sleep(0.1)  # Wait for debounce time or perform other actions
-        while button_pin.value() == 0:
-            pass  # Wait for button release
-        led_pin.off()  # Turn off the LED once the button is released
-        
-        click_count += 1
-        current_time = utime.ticks_ms()
-        if utime.ticks_diff(current_time, last_click_time) > CLICK_TIMEOUT:
-            # If more than 1 second has elapsed since last click, reset count
-            click_count = 1
-        last_click_time = current_time
-        
-        print("Button clicked. Count:", click_count)
-        show("WiFi setup", "Button: %d/5" % click_count, "Keep clicking", "quickly")
-        
-        if click_count == 5:
-            print("Button clicked 5 times! Creating Access Point...")
-            show("5 clicks received", "Starting setup")
-            import new_1
-            if new_1.run_setup(progress=show):
-                start_weather()
-            click_count = 0
-            
-    utime.sleep(0.1)  # Small delay to debounce and reduce CPU usage
+    button = make_button(oled)
+    network.WLAN(network.AP_IF).active(False)
+    show('Starting station', 'Loading settings')
+    ssid, password = load_wifi_credentials()
+    if ssid:
+        def wifi_progress(*lines):
+            if not button.pressed and not button.click_count:
+                show(*lines)
+        connect_to_wifi(ssid, password, progress=wifi_progress, service=button.poll)
+    while True:
+        if ssid and not button.setup_requested:
+            from temp_1 import main as run_weather
+            run_weather(oled, button, ssid, password)
+        if not button.setup_requested:
+            show('WiFi setup', 'Click button 5x', 'to open setup')
+            print('Listening for button....')
+            while not button.poll():
+                utime.sleep_ms(50)
+        button.setup_requested = False
+        button.click_count = 0
+        show('Starting setup')
+        from new_1 import run_setup
+        if run_setup(progress=show):
+            ssid, password = load_wifi_credentials()
+        # On failure, retain the old settings and resume monitoring/recovery.
+
+
+if __name__ == '__main__':
+    main()

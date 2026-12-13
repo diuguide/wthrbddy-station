@@ -3,9 +3,11 @@
 import network
 import socket
 import time
+import utime
 import json
-from conn import connect_to_wifi, save_wifi_credentials
-from config import AP_SSID, AP_PASSWORD
+from conn import connect_to_wifi, save_wifi_credentials, validate_credentials
+from config import (AP_SSID, AP_PASSWORD, SETUP_CLIENT_TIMEOUT,
+                    SETUP_REQUEST_TIMEOUT_MS)
 
 
 # Build on demand to keep the idle station's memory use small.
@@ -98,39 +100,58 @@ e.preventDefault();var b=el('b');if(el('fields').disabled)return;
 var body=JSON.stringify({ssid:el('s').value,password:el('p').value});
 el('fields').disabled=true;b.classList.add('busy');b.textContent='Connecting...';
 showStatus('busy','Connecting to your home Wi-Fi. You can follow progress on the station screen.');
-try{var r=await fetch('/wifi',{method:'POST',headers:{'Content-Type':'application/json'},body:body});
+var controller=new AbortController();var timer=setTimeout(function(){controller.abort();},35000);
+try{var r=await fetch('/wifi',{method:'POST',headers:{'Content-Type':'application/json'},body:body,signal:controller.signal});
 var d=await r.json();if(r.ok&&d.status==='success'){
 showStatus('success',d.message);b.textContent='Connected';el('step2').className='done';el('step2').removeAttribute('aria-current');
 el('step3').className='active';el('step3').setAttribute('aria-current','step');
 }else{showStatus('error',d.message||'Could not connect. Check your Wi-Fi name and password, then try again.');el('fields').disabled=false;}
 }catch(e){showStatus('error','Connection interrupted. Check the station screen. If setup is still active, reconnect to the setup Wi-Fi and try again.');
-el('fields').disabled=false;}
+el('fields').disabled=false;}finally{clearTimeout(timer);}
 b.classList.remove('busy');if(!el('fields').disabled)b.textContent='Try again';};
 </script></body></html>"""
 
 
 def read_request(client):
-    """Read bounded headers/body, including body bytes in the first packet."""
+    """Bound both memory and total read time, including fragmented packets."""
+    deadline = utime.ticks_add(utime.ticks_ms(), SETUP_REQUEST_TIMEOUT_MS)
+
+    def receive(size):
+        remaining = utime.ticks_diff(deadline, utime.ticks_ms())
+        if remaining <= 0:
+            raise OSError('Request timed out')
+        client.settimeout(min(SETUP_CLIENT_TIMEOUT, remaining / 1000))
+        return client.recv(size)
+
     request = b''
     while b'\r\n\r\n' not in request:
-        packet = client.recv(512)
+        packet = receive(512)
         if not packet:
             raise ValueError('Incomplete request')
         request += packet
-        if len(request) > 4096:
+        if len(request) > 4096 and b'\r\n\r\n' not in request:
             raise ValueError('Request too large')
     headers, body = request.split(b'\r\n\r\n', 1)
+    if len(headers) > 4096:
+        raise ValueError('Headers too large')
     lines = headers.decode().split('\r\n')
     method, path, _ = lines[0].split(' ', 2)
-    length = 0
+    length = None
     for line in lines[1:]:
         name, _, value = line.partition(':')
-        if name.lower() == 'content-length':
+        if name.strip().lower() == 'transfer-encoding':
+            raise ValueError('Transfer encoding is not supported')
+        if name.strip().lower() == 'content-length':
+            if length is not None:
+                raise ValueError('Duplicate body length')
             length = int(value.strip())
+    if method == 'POST' and length is None:
+        raise ValueError('Missing body length')
+    length = length or 0
     if length < 0 or length > 1024:
         raise ValueError('Invalid body length')
     while len(body) < length:
-        packet = client.recv(length - len(body))
+        packet = receive(length - len(body))
         if not packet:
             raise ValueError('Incomplete body')
         body += packet
@@ -143,6 +164,14 @@ def send_response(client, status, body, content_type='application/json'):
                'Connection: close\r\n\r\n' % (status, content_type, len(payload)))
     client.sendall(headers.encode())
     client.sendall(payload)
+
+
+def close_socket(sock):
+    if sock is not None:
+        try:
+            sock.close()
+        except OSError as error:
+            print('Socket close failed:', error)
 
 
 def run_setup(progress=None):
@@ -176,15 +205,17 @@ def run_setup(progress=None):
         report('Starting setup', 'Opening web page', ap_ip)
         server = socket.socket()
         server.bind(socket.getaddrinfo('0.0.0.0', 80)[0][-1])
-        server.listen(1)
+        server.listen(2)
         report('Join on iPhone:', AP_SSID, 'Key:' + AP_PASSWORD,
                'Open Safari:', 'http://', ap_ip + '/')
 
         while not connected:
             client, address = server.accept()
             print('Setup request from:', address)
+            method = None
+            saving = False
             try:
-                client.settimeout(10)
+                client.settimeout(SETUP_CLIENT_TIMEOUT)
                 method, path, body = read_request(client)
                 if method == 'GET' and path == '/':
                     send_response(client, '200 OK', get_html_response(), 'text/html')
@@ -192,12 +223,9 @@ def run_setup(progress=None):
                            'Enter home WiFi', 'SSID + password', 'Tap Connect')
                 elif method == 'POST' and path == '/wifi':
                     data = json.loads(body.decode())
-                    ssid = data.get('ssid')
-                    password = data.get('password', '')
-                    if (not isinstance(ssid, str) or not ssid or
-                            len(ssid.encode()) > 32 or not isinstance(password, str) or
-                            len(password.encode()) > 64):
-                        raise ValueError('Invalid SSID or password')
+                    if not isinstance(data, dict):
+                        raise ValueError('Expected WiFi details')
+                    ssid, password = validate_credentials(data.get('ssid'), data.get('password', ''))
                     report('Details received', 'Checking WiFi', ssid)
                     last_progress = []
 
@@ -207,6 +235,7 @@ def run_setup(progress=None):
 
                     if connect_to_wifi(ssid, password, progress=wifi_progress):
                         report('WiFi connected', 'Saving settings')
+                        saving = True
                         save_wifi_credentials(ssid, password)
                         # Provisioning has succeeded even if the phone leaves
                         # before it can receive the response.
@@ -229,25 +258,33 @@ def run_setup(progress=None):
             except Exception as error:
                 print('Setup request failed:', error)
                 if not connected:
-                    report('Setup error', 'Retry on phone', 'Safari: http://', ap_ip + '/')
+                    if method == 'POST':
+                        report('Save failed' if saving else 'Check WiFi name', 'Retry on phone',
+                               'Safari: http://', ap_ip + '/')
                     try:
                         send_response(client, '400 Bad Request', json.dumps({
-                            'status': 'error', 'message': 'Setup could not finish. Please retry.'}))
+                            'status': 'error', 'message': 'Could not save settings. Please retry.' if saving
+                            else 'Enter your home Wi-Fi name and password, then try again.'}))
                     except OSError:
                         pass
             finally:
-                client.close()
+                close_socket(client)
+        # Give the phone time to receive the success response before AP shutdown.
+        time.sleep(0.25)
         return True
     except Exception as error:
         print('Access point setup failed:', error)
         report('Setup unavailable', 'Click 5x to retry')
         return False
     finally:
-        if server is not None:
-            server.close()
-        ap.active(False)
+        close_socket(server)
+        try:
+            ap.active(False)
+        except OSError as error:
+            print('AP shutdown failed:', error)
 
 
 if __name__ == '__main__':
     if run_setup():
-        import temp_1
+        from main import main
+        main()

@@ -101,14 +101,15 @@ def message(*lines):
         return False
 
 
-def update(temperature_f=None, humidity=None):
+def update(temperature_f=None, humidity=None, status=None):
     """Render Fahrenheit and humidity from the existing sensor sample."""
     if _display is None:
         return False
 
     try:
         _display.fill(0)
-        _display.text("wthrbddy", 32, 0)
+        title = (status or "wthrbddy")[:16]
+        _display.text(title, (128 - len(title) * 8) // 2, 0)
         temperature_text = "--.-°F" if temperature_f is None else "%.1f°F" % temperature_f
         humidity_text = "--.-%" if humidity is None else "%.1f%%" % humidity
         _draw_large(temperature_text, 13)
