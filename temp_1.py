@@ -36,25 +36,27 @@ def main():
     hold_start_ms = None
 
     while True:
+        sample_available = False
         try:
             # Read data from DHT22 sensor
             temperature, humidity = read_dht22(DHT_PIN)
             print("Temperature:", temperature, "F")
             print("Humidity:", humidity, "%")
+            sample_available = True
+            # Show the real sample immediately, even if the upload is slow.
+            if oled is not None:
+                oled.update(temperature, humidity)
 
             # Construct URL with temperature and humidity as data points
             url = "{}{:.1f}-{:.1f}-{}".format(BASE_URL, temperature, humidity, STATION_ID)
             print("URL:", url)
 
             # Send GET request
+            response = urequests.get(url)
             try:
-                response = urequests.get(url)
                 print("Response:", response.text)
-                response.close()
             finally:
-                # Reuse this sample even if HTTP fails; send data before OLED I/O.
-                if oled is not None:
-                    oled.update(temperature, humidity)
+                response.close()
 
             # Check for long-press on the same button used in main.py.
             # If held for >= 10 seconds, delete wifi_credentials.json and restart.
@@ -97,6 +99,8 @@ def main():
             time.sleep(0.5)
         except Exception as e:
             print("Error:", e)
+            if not sample_available and oled is not None:
+                oled.message("Sensor error", "Retrying in 10s")
             time.sleep(10)  # Retry after 10 seconds if there's an error
 
 # Run the main function

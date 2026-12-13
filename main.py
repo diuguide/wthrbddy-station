@@ -13,6 +13,22 @@ except Exception as e:
     oled = None
     print("OLED unavailable:", e)
 
+def show(*lines):
+    if oled is not None:
+        oled.message(*lines)
+
+
+def start_weather():
+    show("WiFi connected", "Reading sensor")
+    import temp_1
+
+
+def setup_prompt(*lines):
+    show(*(lines + ("WiFi setup:", "Click button 5x", "quickly to begin")))
+
+
+show("Starting station", "Loading settings")
+
 # Define GPIO pins for button and LED
 button_pin = machine.Pin(BUTTON_PIN, machine.Pin.IN, machine.Pin.PULL_UP)
 led_pin = machine.Pin(LED_PIN, machine.Pin.OUT)
@@ -41,18 +57,22 @@ def load_wifi_credentials():
 
 # Load WiFi credentials and attempt to connect
 ssid, password = load_wifi_credentials()
-if ssid and password:
-    if connect_to_wifi(ssid, password):
+if ssid:
+    if connect_to_wifi(ssid, password, progress=show):
         print("WiFi connected successfully. Running temp_1.py...")
-        if oled is not None:
-            oled.update()
-        import temp_1
+        start_weather()
         while True:
             pass  # Infinite loop to stop further execution
+    setup_prompt("Saved WiFi failed")
+else:
+    setup_prompt("No saved WiFi")
 
 print('Listening for button....')
 # Main loop to listen for button press
 while True:
+    if click_count and utime.ticks_diff(utime.ticks_ms(), last_click_time) > CLICK_TIMEOUT:
+        click_count = 0
+        setup_prompt("Clicks timed out")
     
     if button_pin.value() == 0:
         # Button pressed (pull-up resistor configuration)
@@ -70,9 +90,14 @@ while True:
         last_click_time = current_time
         
         print("Button clicked. Count:", click_count)
+        show("WiFi setup", "Button: %d/5" % click_count, "Keep clicking", "quickly")
         
         if click_count == 5:
             print("Button clicked 5 times! Creating Access Point...")
+            show("5 clicks received", "Starting setup")
             import new_1
+            if new_1.run_setup(progress=show):
+                start_weather()
+            click_count = 0
             
     utime.sleep(0.1)  # Small delay to debounce and reduce CPU usage
