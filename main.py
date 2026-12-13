@@ -5,6 +5,14 @@ import json
 from conn import connect_to_wifi
 from config import BUTTON_PIN, LED_PIN, CLICK_TIMEOUT, CREDENTIALS_FILE
 
+# The display is optional, including when its files have not been uploaded.
+try:
+    import weather_display as oled
+    oled.initialize()
+except Exception as e:
+    oled = None
+    print("OLED unavailable:", e)
+
 # Define GPIO pins for button and LED
 button_pin = machine.Pin(BUTTON_PIN, machine.Pin.IN, machine.Pin.PULL_UP)
 led_pin = machine.Pin(LED_PIN, machine.Pin.OUT)
@@ -36,6 +44,8 @@ ssid, password = load_wifi_credentials()
 if ssid and password:
     if connect_to_wifi(ssid, password):
         print("WiFi connected successfully. Running temp_1.py...")
+        if oled is not None:
+            oled.update()
         import temp_1
         while True:
             pass  # Infinite loop to stop further execution

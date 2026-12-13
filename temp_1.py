@@ -6,6 +6,14 @@ import network
 import os
 from config import DHT_PIN, LED_PIN, BUTTON_PIN, BASE_URL, STATION_ID, LONG_PRESS_TIME, POLL_INTERVAL, POLL_CHECKS, CREDENTIALS_FILE
 
+# Also initialize when this script is run directly; main.py shares this module.
+try:
+    import weather_display as oled
+    oled.initialize()
+except Exception as e:
+    oled = None
+    print("OLED unavailable:", e)
+
 # Function to read data from DHT22 sensor
 def read_dht22(pin):
     d = dht.DHT22(machine.Pin(pin))  # Create DHT22 object
@@ -39,9 +47,14 @@ def main():
             print("URL:", url)
 
             # Send GET request
-            response = urequests.get(url)
-            print("Response:", response.text)
-            response.close()
+            try:
+                response = urequests.get(url)
+                print("Response:", response.text)
+                response.close()
+            finally:
+                # Reuse this sample even if HTTP fails; send data before OLED I/O.
+                if oled is not None:
+                    oled.update(temperature, humidity)
 
             # Check for long-press on the same button used in main.py.
             # If held for >= 10 seconds, delete wifi_credentials.json and restart.
