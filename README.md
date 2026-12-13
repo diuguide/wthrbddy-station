@@ -105,6 +105,42 @@ existing `wifi_credentials.json` unless you intend to reconfigure the station.
 An `unexpected keyword argument` error after an update usually means mixed files
 or a cached old module. Upload the complete set and restart; credentials can stay.
 
+## Pipeline and releases
+
+GitHub Actions runs the host tests and packages firmware on pull requests to
+`main`, pushes to `main`, and `v*` tags. The required merge check is **Station CI**.
+The Actions run provides a `station-firmware` artifact for 30 days. No Pico or
+Wi-Fi credentials are needed for CI; host tests use hardware fakes.
+
+To publish a release after merging and checking the hardware:
+
+```sh
+git switch main
+git pull --ff-only
+git tag v1.0.0
+git push origin v1.0.0
+```
+
+Use a new tag for every release. The pipeline tests the tagged revision, then
+creates a GitHub Release with a ZIP and its SHA-256 checksum. The ZIP contains the
+eight firmware files, the USB deployment tool, licenses, instructions, a full
+commit identifier and file checksums. It does not contain saved Wi-Fi settings.
+This is a MicroPython source bundle; install MicroPython 1.24.1 separately.
+
+Download and extract a release, then run from its extracted directory:
+
+```sh
+sha256sum -c SHA256SUMS
+python3 -m venv .venv
+.venv/bin/pip install mpremote
+.venv/bin/python tools/deploy.py --port /dev/ttyACM0
+```
+
+To roll back, install an older release with the same command. Saved Wi-Fi
+settings are preserved. CI does not flash hardware; complete the hardware
+checks below before tagging. Local packaging uses:
+`python3 tools/package_firmware.py --revision "$(git rev-parse HEAD)"`.
+
 ## Verification
 
 ```sh
