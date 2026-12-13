@@ -2,14 +2,12 @@
 
 import machine
 import utime
-from config import BUTTON_PIN, LED_PIN, CLICK_TIMEOUT, LONG_PRESS_TIME
+from config import BUTTON_PIN, CLICK_TIMEOUT, LONG_PRESS_TIME
 
 
 class Button:
     def __init__(self, on_click=None, on_hold=None, on_reset=None):
         self.pin = machine.Pin(BUTTON_PIN, machine.Pin.IN, machine.Pin.PULL_UP)
-        self.led = machine.Pin(LED_PIN, machine.Pin.OUT)
-        self.led.off()
         self.on_click = on_click
         self.on_hold = on_hold
         self.on_reset = on_reset
@@ -37,9 +35,7 @@ class Button:
             self.stable = value
             if self.pressed:
                 self.pressed_at = now
-                self.led.on()
             else:
-                self.led.off()
                 if self.hold_seconds < 2:
                     if self.last_click is None or utime.ticks_diff(now, self.last_click) > CLICK_TIMEOUT:
                         self.click_count = 0

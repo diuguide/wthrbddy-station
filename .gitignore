@@ -147,7 +147,7 @@ env.bak/
 venv.bak/
 
 # Local credentials
-wifi_credentials.json
+wifi_credentials.json*
 
 # Spyder project settings
 .spyderproject

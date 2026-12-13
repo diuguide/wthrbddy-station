@@ -53,11 +53,20 @@ Disconnect power before changing wiring.
 | OLED SDA | Physical 1 / GP0 | I2C bus 0 SDA |
 | DHT22 data | GP15 | Sensor input |
 | Button | GP17 to GND | Active low, internal pull-up |
-| Status LED | GP16 | Existing station LED circuit |
 
 The OLED must use an SSD1306 controller at I2C address `0x3C`; SH1106 modules need
 another driver. Keep the DHT22 data pull-up from the existing sensor circuit.
 Pin assignments, setup network details, upload endpoint and timing are in `config.py`.
+
+### Remove the old status LED
+
+The OLED now provides status feedback; the firmware no longer drives an external LED.
+Disconnect USB and any other power source, then remove the LED circuit's jumper
+from **GP16 (physical pin 21)**, its series resistor and LED, and its own ground
+return wire. The exact ground pin used by that branch is not recorded here;
+trace the wire from the LED. Keep shared ground rails and the ground connections
+for the OLED, DHT22 and button. The button stays on **GP17 (physical pin 22)**.
+See the [official Pico W pinout](https://datasheets.raspberrypi.com/picow/PicoW-A4-Pinout.pdf).
 
 ## Upload from VS Code / terminal
 

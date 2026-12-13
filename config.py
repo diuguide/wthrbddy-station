@@ -3,7 +3,6 @@
 
 # Hardware pin assignments
 BUTTON_PIN = 17
-LED_PIN = 16
 DHT_PIN = 15
 
 # Network settings
