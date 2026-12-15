@@ -148,22 +148,32 @@ class ButtonTests(unittest.TestCase):
 
 class RuntimeTests(unittest.TestCase):
     def run_station(self, duration=6500, status=200, http_error=False, sensor_error=False,
-                    wifi=False, recover=False, oled_failure=False, latency=0):
+                    wifi=False, recover=False, oled_failure=False, latency=0,
+                    station_id=1, init_error=False, fail_after=None, hdc=False,
+                    connect_latency=0, press_before_upload=False, temperatures=None):
         clock = Clock()
         sensor = Mock()
         measured_at = []
         def measure():
             measured_at.append(clock.now)
-            if sensor_error:
-                raise OSError('DHT disconnected')
+            if sensor_error or (fail_after is not None and len(measured_at) > fail_after):
+                raise OSError('Sensor disconnected')
         sensor.measure.side_effect = measure
         sensor.temperature.return_value = 20
+        if temperatures is not None:
+            sensor.temperature.side_effect = temperatures
         sensor.humidity.return_value = 50
         dht = types.SimpleNamespace(DHT22=Mock(return_value=sensor))
         wlan = Mock()
         wlan.isconnected.return_value = wifi
         button = types.SimpleNamespace(pressed=False, click_count=0,
                                        poll=Mock(side_effect=lambda: clock.now >= duration))
+        if press_before_upload:
+            def poll():
+                if button.poll.call_count == 2:
+                    button.pressed = True
+                return clock.now >= duration
+            button.poll.side_effect = poll
         oled = Mock()
         oled.update.return_value = not oled_failure
         response = Mock(status_code=status)
@@ -176,13 +186,23 @@ class RuntimeTests(unittest.TestCase):
             return response
         requests = types.SimpleNamespace(get=Mock(side_effect=get))
         def connect(*args, **kwargs):
+            clock.now += connect_latency
             if recover:
                 wlan.isconnected.return_value = True
             return recover
         connector = Mock(side_effect=connect)
         config = load_module('config_test', 'config.py')
+        config.STATION_ID = station_id
+        config.SENSOR_TYPE = 'auto_i2c' if station_id in (3, 4) else 'dht22'
+        config.MAX_TEMPERATURE_C = 80 if config.SENSOR_TYPE == 'dht22' else 125
+        bus_factory = Mock(side_effect=OSError('I2C unavailable')) if init_error else Mock()
+        sensor.identify.return_value = True
+        si_factory = Mock(return_value=Mock(identify=Mock(return_value=False)) if hdc else sensor)
+        hdc_factory = Mock(return_value=sensor)
         with patch.dict(sys.modules, {
-            'config':config, 'dht':dht, 'machine':types.SimpleNamespace(Pin=Mock()),
+            'config':config, 'dht':dht, 'machine':types.SimpleNamespace(Pin=Mock(), I2C=bus_factory),
+            'si7021':types.SimpleNamespace(Si7021=si_factory),
+            'hdc1080':types.SimpleNamespace(HDC1080=hdc_factory),
             'utime':clock, 'network':types.SimpleNamespace(STA_IF=0,WLAN=Mock(return_value=wlan)),
             'urequests':requests, 'conn':types.SimpleNamespace(connect_to_wifi=connector),
         }), patch('builtins.print'):
@@ -190,7 +210,49 @@ class RuntimeTests(unittest.TestCase):
             module.main(oled, button, 'home', 'secret')
         return types.SimpleNamespace(module=module, sensor=sensor, dht=dht, measured_at=measured_at,
             requests=requests, uploads_at=uploads_at, response=response, connector=connector,
-            button=button, oled=oled, clock=clock, config=config)
+            button=button, oled=oled, clock=clock, config=config,
+            bus_factory=bus_factory, si_factory=si_factory, hdc_factory=hdc_factory)
+
+    def test_hdc1080_detection_uploads_with_station_three_id(self):
+        run = self.run_station(wifi=True, station_id=3, hdc=True)
+        run.hdc_factory.assert_called_once()
+        run.dht.DHT22.assert_not_called()
+        self.assertEqual(run.requests.get.call_args.args, (run.config.BASE_URL+'68.0-50.0-3',))
+
+    def test_hdc1080_read_failure_stops_uploads_until_sensor_recovers(self):
+        run = self.run_station(wifi=True, station_id=3, hdc=True, fail_after=1)
+        self.assertEqual(run.uploads_at, [0])
+        self.assertEqual(run.oled.update.call_args.kwargs, {'status':'Sensor retry'})
+
+    def test_si7021_stations_reuse_sensor_and_upload_with_correct_id(self):
+        for station_id in (3, 4):
+            with self.subTest(station_id=station_id):
+                run = self.run_station(wifi=True, station_id=station_id)
+                run.si_factory.assert_called_once()
+                run.dht.DHT22.assert_not_called()
+                self.assertEqual(run.measured_at, [0,2000,4000,6000])
+                self.assertEqual(run.requests.get.call_args.args,
+                                 (run.config.BASE_URL+'68.0-50.0-%d' % station_id,))
+
+    def test_si7021_bus_initialization_failure_retries_without_stopping_buttons(self):
+        run = self.run_station(wifi=True, station_id=3, init_error=True)
+        self.assertEqual(run.bus_factory.call_count, 4)
+        run.requests.get.assert_not_called()
+        self.assertGreater(run.button.poll.call_count, 100)
+        self.assertEqual(run.oled.update.call_args.kwargs, {'status':'Sensor retry'})
+
+    def test_si7021_disconnection_never_uploads_old_measurement(self):
+        run = self.run_station(wifi=True, station_id=3, fail_after=1)
+        self.assertEqual(run.uploads_at, [0])
+        self.assertEqual(run.oled.update.call_args.args, (None, None))
+        self.assertEqual(run.oled.update.call_args.kwargs, {'status':'Sensor retry'})
+
+    def test_station_two_keeps_dht22_and_its_upload_id(self):
+        run = self.run_station(wifi=True, station_id=2)
+        run.dht.DHT22.assert_called_once()
+        run.si_factory.assert_not_called()
+        run.bus_factory.assert_not_called()
+        self.assertEqual(run.requests.get.call_args.args, (run.config.BASE_URL+'68.0-50.0-2',))
 
     def test_reuses_sensor_paces_samples_and_uploads_independently(self):
         run = self.run_station(wifi=True)
@@ -228,6 +290,22 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual(run.connector.call_count, 2)
         run.requests.get.assert_not_called()
         self.assertGreater(len(run.measured_at), 10)
+
+    def test_reconnection_samples_again_before_uploading_an_overdue_reading(self):
+        run = self.run_station(wifi=False, recover=True, connect_latency=5000,
+                               duration=6000)
+        self.assertGreaterEqual(run.uploads_at[0], 5000)
+        self.assertEqual(run.uploads_at[0], run.measured_at[1])
+
+    def test_button_detected_before_upload_defers_blocking_network_work(self):
+        run = self.run_station(wifi=True, press_before_upload=True, duration=1000)
+        run.requests.get.assert_not_called()
+
+    def test_sub_display_precision_changes_do_not_redraw_oled(self):
+        run = self.run_station(wifi=True, temperatures=[20, 20.001, 20.002, 20.003])
+        self.assertEqual(len(run.measured_at), 4)
+        self.assertEqual(len(run.uploads_at), 2)
+        run.oled.update.assert_called_once()
 
     def test_bad_sensor_never_uploads_stale_or_fake_values(self):
         run = self.run_station(wifi=True, sensor_error=True)
