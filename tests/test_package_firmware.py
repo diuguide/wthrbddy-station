@@ -25,7 +25,8 @@ class PackageTests(unittest.TestCase):
             with ZipFile(archive) as bundle:
                 manifest = json.loads(bundle.read('manifest.json'))
                 firmware = {'config.py', 'button.py', 'conn.py', 'new_1.py',
-                            'temp_1.py', 'weather_display.py', 'ssd1306.py', 'main.py'}
+                            'temp_1.py', 'weather_sensor.py', 'si7021.py', 'hdc1080.py',
+                            'weather_display.py', 'ssd1306.py', 'main.py'}
                 self.assertEqual(set(manifest['firmware']), firmware)
                 self.assertEqual(manifest['revision'], revision)
                 self.assertEqual(set(bundle.namelist()), firmware | {

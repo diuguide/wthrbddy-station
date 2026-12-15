@@ -1,12 +1,11 @@
 """Read locally even when offline; retry network work without long idle sleeps."""
 
-import dht
-import machine
 import utime
 import network
 import urequests
 from conn import connect_to_wifi
-from config import (DHT_PIN, BASE_URL, STATION_ID, SAMPLE_INTERVAL_MS,
+from weather_sensor import create_sensor
+from config import (MAX_TEMPERATURE_C, BASE_URL, STATION_ID, SAMPLE_INTERVAL_MS,
                     UPLOAD_INTERVAL_MS, UPLOAD_RETRY_MS, MAX_UPLOAD_RETRY_MS,
                     WIFI_RETRY_MS, HTTP_TIMEOUT)
 
@@ -28,7 +27,7 @@ def main(oled=None, button=None, ssid=None, password=None):
         # Direct execution follows the same setup/reset behavior as main.py.
         from main import make_button
         button = make_button(oled)
-    sensor = dht.DHT22(machine.Pin(DHT_PIN))
+    sensor = None
     wlan = network.WLAN(network.STA_IF)
     temperature = humidity = None
     sample_valid = False
@@ -44,7 +43,10 @@ def main(oled=None, button=None, ssid=None, password=None):
         title = ('Sensor retry' if not sample_valid else
                  'WiFi offline' if not wlan.isconnected() else
                  'Upload retry' if not upload_ok else None)
-        frame = (temperature, humidity, title)
+        # I2C sensors resolve much smaller changes than the OLED can show.
+        # Compare the displayed precision to avoid identical framebuffer writes.
+        frame = (None if temperature is None else '%.1f' % temperature,
+                 None if humidity is None else '%.1f' % humidity, title)
         if oled is not None and frame != previous_frame:
             oled.update(temperature, humidity, status=title)
         previous_frame = frame
@@ -55,10 +57,12 @@ def main(oled=None, button=None, ssid=None, password=None):
         now = utime.ticks_ms()
         if utime.ticks_diff(now, next_sample) >= 0:
             try:
+                if sensor is None:
+                    sensor = create_sensor()
                 sensor.measure()
                 celsius = sensor.temperature()
                 humidity = sensor.humidity()
-                if not (-40 <= celsius <= 80 and 0 <= humidity <= 100):
+                if not (-40 <= celsius <= MAX_TEMPERATURE_C and 0 <= humidity <= 100):
                     raise ValueError('Sensor reading out of range')
                 temperature = celsius * 9 / 5 + 32
                 sample_valid = True
@@ -75,8 +79,12 @@ def main(oled=None, button=None, ssid=None, password=None):
             connect_to_wifi(ssid, password, max_attempts=5, delay=1, service=button.poll)
             next_wifi = utime.ticks_add(utime.ticks_ms(), WIFI_RETRY_MS)
             previous_frame = None
+            # Reconnection can outlast the sample interval. Service the button
+            # and take any overdue measurement before uploading again.
+            continue
         if button.poll():
             return
+        interacting = button.pressed or button.click_count
         now = utime.ticks_ms()
         if not interacting and sample_valid and wlan.isconnected() and utime.ticks_diff(now, next_upload) >= 0:
             try:
